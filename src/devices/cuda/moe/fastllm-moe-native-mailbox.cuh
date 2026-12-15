@@ -368,6 +368,40 @@ struct NativeMoeMailbox {
             // The full graph orders all routed reductions before the last one.
             // One completion protects every CPU result and timing sample.
             checkCudaErrors("Native full completion", cudaEventSynchronize(fullLast->completed));
+            if (cache.forecast && !cache.forecast->drafts.empty()) {
+                auto &f = *cache.forecast;
+                int matched = 0, hits = 0, total = 0;
+                for (auto &layer : fullLayers) {
+                    auto &w = *layer;
+                    if (!w.pending || w.rows != int(f.drafts.size()) + 1 || w.topk != 6) continue;
+                    hits += w.hits; total += w.routes;
+                    if (w.table < 0 || w.table >= 8) continue;
+                    for (int row = 1; row < w.rows; ++row) {
+                        int token = f.drafts[row-1];
+                        auto &e = f.history[unsigned(token) % f.history.size()];
+                        if (e.token != token) { e = V41Forecast::Entry{}; e.token = token; }
+                        int offset = w.table * 6;
+                        int previous[6];
+                        for (int j = 0; j < 6; ++j) previous[j] = e.repeats[offset+j];
+                        int old[6];
+                        for (int j = 0; j < 6; ++j) old[j] = e.experts[offset+j];
+                        for (int j = 0; j < 6; ++j) {
+                            const int r = row * 6 + j;
+                            const int key = w.table * 384 + w.host->ids[r];
+                            if (key == f.predicted && w.host->resident[r] >= 0) matched = 1;
+                            e.experts[offset+j] = key;
+                            int repeats = 1;
+                            for (int k = 0; k < 6; ++k)
+                                if (old[k] == key) repeats = std::min(15, previous[k] + 1);
+                            e.repeats[offset+j] = (unsigned char)repeats;
+                        }
+                    }
+                }
+                if (std::getenv("FT41_TRACE"))
+                    std::fprintf(stderr, "[Predict41] %d %d %.1f %d %d\n",
+                        int(f.predicted >= 0), matched, f.uploadUs, hits, total);
+                f.drafts.clear();
+            }
             for (auto &entry : fullLayers) Observe(*entry, false);
             fullLast = nullptr;
         }

@@ -341,7 +341,21 @@ struct NativeMoeMailbox;
 struct PageableExpertSource;
 void FinishNativeMoeMailbox(struct DeviceCache &cache, bool observe);
 
+// A bounded, per-device history for the first eight routing layers.
+// History changes cache placement only. Target routing remains authoritative.
+struct V41Forecast {
+    struct Entry {
+        int token = -1;
+        std::array<int, 48> experts{};
+        std::array<unsigned char, 48> repeats{};
+    };
+    std::vector<Entry> history = std::vector<Entry>(1024);
+    std::vector<int> drafts;
+    int predicted = -1;
+    double uploadUs = 0;
+};
 struct DeviceCache {
+    std::unique_ptr<V41Forecast> forecast;
     const OffloadGroup *recordGroup = nullptr;
     OffloadGroup *tensorParallelOwner = nullptr;
     bool attempted = false;
@@ -3894,6 +3908,9 @@ static bool ComputeBatchExperts(const fastllm::Data &input, fastllm::Data &activ
 }
 
 static int EndMoeFrequencyStep(DeviceCache &cache);
+static int PublishV41Admissions(DeviceCache &cache,
+    const std::vector<fastllm::MoeFrequencyPolicy::Admission> &admissions,
+    fastllm::MoeFrequencyPolicy::RuntimeBudget *budget);
 
 // Complete immutable native caches do not need a CPU routing round trip.
 // Stable expert ordering groups weight reads while routeMap retains each
@@ -4830,6 +4847,13 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         budget->maxBytes=uint64_t(cache.frequencyCreditUs/budget->uploadUsPerByte);
     }
     const auto admissions = cache.frequency->EndStep(budget);
+    return PublishV41Admissions(cache, admissions, budget);
+}
+
+static int PublishV41Admissions(DeviceCache &cache,
+        const std::vector<fastllm::MoeFrequencyPolicy::Admission> &admissions,
+        fastllm::MoeFrequencyPolicy::RuntimeBudget *budget) {
+    auto &group = *cache.frequencyGroup;
     if (admissions.empty()) return 0;
     int previousDevice = -1;
     checkCudaErrors("MoE admission device", cudaGetDevice(&previousDevice));
@@ -4987,6 +5011,45 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
     checkCudaErrors("MoE global admission fence", cudaEventRecord(cache.admissionDone, stream));
     checkCudaErrors("MoE admission restore device", cudaSetDevice(previousDevice));
     return count;
+}
+
+// Runs on the request thread before the verifier enters its cache scope.
+void FastllmCudaV41Forecast(fastllm::Data **weights, int count,
+        const std::vector<int> &drafts, bool issue) {
+    if (drafts.empty() || drafts.size() > 5 || FastllmCudaGraphIsCapturingFast()) return;
+    auto *group = FindHybridGroup(weights, count);
+    if (!group || !group->layout.deepSeekV41 || group->layout.experts != 384 ||
+        group->tableKeys.size() != 40 || group->tensorParallelRequested ||
+        !group->expertDevices.empty() || group->fullyResident) return;
+    auto *cache = GetDeviceCache(*group, false);
+    if (!cache || !cache->frequency || cache->frequencyActive ||
+        cache->frequencyGroup != group || !cache->prefillWorkspace.expired() ||
+        !cache->epKeySlots.empty() || cache->frequencyStepUs > 0 || group->deviceCaches.size() != 1) return;
+    if (!cache->forecast) cache->forecast = std::make_unique<V41Forecast>();
+    auto &f = *cache->forecast;
+    f.drafts = drafts; f.predicted = -1; f.uploadUs = 0;
+    if (!issue) return;
+    const double start = HybridNowUs();
+    float best = -1;
+    fastllm::MoeFrequencyPolicy::Admission choice;
+    for (int row = 0; row < int(drafts.size()); ++row) {
+        const int token = drafts[row];
+        auto &entry = f.history[unsigned(token) % f.history.size()];
+        if (token < 0 || entry.token != token) continue;
+        for (int i = 0; i < 48; ++i) {
+            if (entry.repeats[i] < 2) continue;
+            const int key = entry.experts[i];
+            const auto proposed = cache->frequency->PredictOne(key);
+            if (proposed.slot < 0) continue;
+            const float score = (cache->frequency->Score(key) + entry.repeats[i]) / (1 + row);
+            if (score > best) { best = score; choice = proposed; }
+        }
+    }
+    if (choice.slot < 0) return;
+    cache->frequency->Admit(choice.key / 384, choice);
+    PublishV41Admissions(*cache, {choice}, nullptr);
+    f.predicted = choice.key;
+    f.uploadUs = HybridNowUs() - start;
 }
 
 static void EndDeviceMoeDecode(DeviceCache &cache) {

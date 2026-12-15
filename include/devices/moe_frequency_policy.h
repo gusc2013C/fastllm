@@ -296,6 +296,20 @@ public:
         ApplyAdmission(admission);
     }
 
+    // One speculative replacement between complete serialized decode steps.
+    // Do not change heat, advance the step counter or touch a leased slot.
+    Admission PredictOne(int key) const {
+        if (active || !config.maxReplacements || key < 0 || key >= int(keys.size()) ||
+            !keys[key].eligible || keys[key].slot >= 0 || keys[key].score <= 0 ||
+            config.maxBytes != 0) return {};
+        const int slot = FindPrefillVictim(residents[keyPartitions[key]], 0, -1, 0, {});
+        if (slot < 0) return {};
+        const int old = slots[slot];
+        if (old >= 0 && (steps - keys[old].admitted < uint64_t(config.minimumResidence) ||
+            keys[key].score + 2.0f < keys[old].score)) return {};
+        return {key, slot};
+    }
+
     float Score(int key) const { return keys[key].score; }
     int Slot(int key) const { return keys[key].slot; }
 

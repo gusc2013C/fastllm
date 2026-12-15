@@ -68,6 +68,10 @@
 #include <mutex>
 #include <sstream>
 
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+void FastllmCudaV41Forecast(fastllm::Data **, int, const std::vector<int> &, bool);
+#endif
+
 namespace fastllm {
     // Per-request inputs and outputs have stable addresses. Temporary tensors
     // created while capturing are owned by the graph allocator until teardown.
@@ -1833,6 +1837,22 @@ namespace fastllm {
             }
         }
 
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (drafts > 0 && DsEnvFlag("FT41_FORECAST") && !weights.empty() &&
+            v41DsparkTpDevices.empty() && weights[0].size() == 770) {
+            bool issue = true;
+            if (DsEnvFlag("FT41_TRACE")) {
+                // Local benchmark A/B toggle. No request-controlled file paths.
+                static thread_local bool enabled = true;
+                if (auto file = std::fopen("forecast41.txt", "r")) {
+                    enabled = std::fgetc(file) == '1';
+                    std::fclose(file);
+                }
+                issue = enabled;
+            }
+            FastllmCudaV41Forecast(weights[0].data(), int(weights[0].size()), draftTokens, issue);
+        }
+#endif
         const double forwardStart = DsTick();
         std::vector<int> ret = ForwardSegments(segments, *idsPtr, inputEmbeds, imageMask, generationConfigs,
                                                lastTokens, retLogits, samplingPastKeyValues);
