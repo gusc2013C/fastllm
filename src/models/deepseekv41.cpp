@@ -4369,6 +4369,83 @@ namespace fastllm {
         (void)attentionMask;
         AssertInFastLLM(batch == 1 && inputIds.dims.size() == 2 && inputIds.dims[0] == 1,
                         "DeepSeekV41Model::ForwardBatch only supports one sequence per call.");
+        // At a repeated prompt boundary the final response snapshot may have
+        // already overwritten the sliding window. Materialize the shared prefix
+        // only on a full miss, at a known boundary or a previously observed prefix.
+        static const bool learnPrefix = V41EnvFlag("FT41_LEARN_PREFIX");
+        const int count = inputIds.dims[1];
+        if (learnPrefix && count >= 200 && count <= GetChunkedPrefillSize() &&
+            this->saveHistoryChat && !V41PrefixCacheDisabled() && !pastKeyValues.empty() &&
+            !generationConfig.output_logits && positionIds.dims == inputIds.dims &&
+            V41FirstPosition(&positionIds) == 0) {
+            auto registered = GetStateByFirstKey(&pastKeyValues[0].first);
+            if (registered && !registered->pendingMultimodal && registered->totalLen == 0) {
+                const auto ids = V41ReadTokenIds(inputIds);
+                if (!V41HasImageToken(ids, image_token_id)) {
+                    // A full scheduler chunk is already a boundary. Save it without
+                    // dividing that forward or requesting an extra prediction.
+                    if (count == GetChunkedPrefillSize()) {
+                        auto out = ForwardSingle(inputIds, positionIds, pastKeyValues,
+                                                 generationConfig, lastTokens, retLogits, nullptr, nullptr);
+                        if (registered->totalLen == count) {
+                            auto m = SnapshotState(*registered, ids);
+                            if (m) {
+                                v41HistoryCache.Record(m);
+                                if (V41PrefixCacheDebug()) printf("[Prefix41] chunk=%d\n", count);
+                            }
+                        }
+                        return out;
+                    }
+                    auto candidates = v41HistoryCache.GetCandidates(ids, {});
+                    int cut = 0;
+                    for (const auto &candidate : candidates) {
+                        if (candidate.first->imageKeys.empty()) {
+                            cut = std::min(count - 8, candidate.second);
+                            break;
+                        }
+                    }
+                    // Optionally separate a long stable system/tool definition from
+                    // a short first question. The configured ID comes from this tokenizer.
+                    static const int userMarker = V41EnvInt("FT41_USER_MARKER", -1);
+                    if (userMarker >= 0 && cut < 192) {
+                        auto it = std::find(ids.begin(), ids.end(), userMarker);
+                        if (it != ids.end()) {
+                            const int boundary = int(it - ids.begin()) + 1;
+                            if (count - boundary >= 2 && count - boundary <= 64) cut = boundary;
+                        }
+                    }
+                    cut -= cut % 2;
+                    if (V41PrefixCacheDebug())
+                        printf("[Prefix41] seen=%d length=%d cut=%d\n", (int)candidates.size(), count, cut);
+                    if (cut >= 192) {
+                        Data prefix, suffix, prefixPos, suffixPos;
+                        Split(inputIds, 1, 0, cut, prefix);
+                        Split(inputIds, 1, cut, count, suffix);
+                        Split(positionIds, 1, 0, cut, prefixPos);
+                        Split(positionIds, 1, cut, count, suffixPos);
+                        // Run every layer to preserve the complete sliding window.
+                        // Discard the intermediate prediction without sampling.
+                        GenerationConfig greedy;
+                        greedy.do_sample = false;
+                        greedy.top_k = 1;
+                        ForwardSingle(prefix, prefixPos, pastKeyValues, greedy, lastTokens,
+                                      nullptr, nullptr, nullptr);
+                        if (registered->totalLen == cut) {
+                            auto memory = SnapshotState(*registered, ids);
+                            if (memory) {
+                                v41HistoryCache.Record(memory);
+                                if (V41PrefixCacheDebug()) {
+                                    printf("[Prefix41] stored=%d\n", cut);
+                                    fflush(stdout);
+                                }
+                            }
+                        }
+                        return ForwardSingle(suffix, suffixPos, pastKeyValues, generationConfig,
+                                             lastTokens, retLogits, nullptr, nullptr);
+                    }
+                }
+            }
+        }
         return ForwardSingle(inputIds, positionIds, pastKeyValues, generationConfig, lastTokens, retLogits,
                              nullptr, nullptr);
     }
