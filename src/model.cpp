@@ -147,7 +147,8 @@ struct V41Bank {
     Entry *entry=nullptr;
     bool warm=false,used=false;
     int saved=0;std::atomic<int> restored{0};
-    std::thread readers[2];
+    std::thread readers[16];
+    std::atomic<int> remaining{0};
     std::chrono::steady_clock::time_point start;
     V41Bank() {
         auto *prefix=std::getenv("FT41_BANK1");
@@ -171,11 +172,14 @@ struct V41Bank {
         used=true;
         if(warm){
             start=std::chrono::steady_clock::now();
-            for(int tid=0;tid<2;++tid) readers[tid]=std::thread([this,tid](){
-                for(int n=tid;n<4;n+=2){
-                    volatile const unsigned char *view=views[n];
-                    for(size_t off=0;off<head+experts*3*unit;off+=4096)(void)view[off];
-                }
+            const int n=16;
+            remaining=n;
+            for(int tid=0;tid<n;++tid) readers[tid]=std::thread([this,tid](){
+                constexpr size_t pages=(head+experts*3*unit)/4096;
+                const volatile unsigned char *view=views[tid%4];
+                size_t part=tid/4;
+                for(size_t pg=pages*part/4;pg<pages*(part+1)/4;++pg)(void)view[pg*4096];
+                if(--remaining==0)std::fprintf(stderr,"[Boot41] mapped %.3f\n",std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
             });
         }
         std::fprintf(stderr,"[Bank41] %s attached, four NUMA views\n",warm?"reuse":"populate");
@@ -5160,6 +5164,10 @@ V41Bank& v41bank(){static V41Bank b;return b;}
                                                     DataType linearDataType, int groupCnt, bool skipTokenizer, const std::string &modelConfig,
                                                     const std::string &loraPath, bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
                                                     const std::string &dtypeConfigString, const ContextOptions &contextOptions) {
+        const auto bootStart=std::chrono::steady_clock::now();
+        auto checkpoint=[&](const char* phase){
+            if(std::getenv("FT41_REUSE1")) std::fprintf(stderr,"[Boot41] %s %.3f\n",phase,std::chrono::duration<double>(std::chrono::steady_clock::now()-bootStart).count());
+        };
         if (std::getenv("FT41_REUSE1")) (void)v41bank();
         if (moeGroupCnt == -1) {
             moeGroupCnt = groupCnt;
@@ -5291,6 +5299,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
             }
         }
         SafeTensors safeTensors(stFiles);
+        checkpoint("index");
 
         // 2. 创建网络基本信息
         std::string configFile = path + "config.json";
@@ -5438,6 +5447,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
         // 记录模型目录，供需要自行读取超大张量的模型（如 DeepSeek-V4.1 Engram 表）使用
         model->weight.AddDict("model_directory", path);
         model->InitParams();
+        checkpoint("init");
         if (model->contextPlan.configured) model->max_positions = model->contextPlan.effectiveLength;
 
         // 4.1 读取权重
@@ -5446,6 +5456,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
         // tensorMap[name]代表本名为name的tensor，创建后的名字以及类型
         // 有些tensor被共享，可能需要创建多次
         auto tensorMap = model->GetTensorMap(tensors);
+        checkpoint("names");
         tensors.erase(
             std::remove_if(tensors.begin(), tensors.end(),
                 [&](const std::string &name) {
@@ -5620,8 +5631,9 @@ V41Bank& v41bank(){static V41Bank b;return b;}
 
             totalBytes += tensor.bytes;
             int current = ++cur;
-            printf("Load %d \r", current * 100 / prepareTotal);
-            fflush(stdout);
+            if(current==1 || current==prepareTotal || current*100/prepareTotal!=(current-1)*100/prepareTotal){
+                printf("Load %d \r", current * 100 / prepareTotal);fflush(stdout);
+            }
             if (current == prepareTotal ||
                 current * 100 / prepareTotal != (current - 1) * 100 / prepareTotal) {
                 ReportModelLoadProgress("weights_prepare", current, prepareTotal);
@@ -5631,6 +5643,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
             ReportModelLoadProgress("weights_prepare", 1, 1);
         }
         model->OnWeightsCreated(allWeightNames);
+        checkpoint("create");
         const WeightMergeIndex mergeIndex(model->weightMergeRules);
         std::stable_sort(tensors.begin(), tensors.end(),
                          [&](const std::string &a, const std::string &b) {
@@ -5652,8 +5665,9 @@ V41Bank& v41bank(){static V41Bank b;return b;}
             completedLoadBytes += tensorBytes;
             uint64_t currentBytes = completedLoadBytes;
             int progress = std::min(100, current * 100 / loadProgressTotal);
-            printf("Loading %d \r", progress);
-            fflush(stdout);
+            if(current==1 || progress!=(current-1)*100/loadProgressTotal){
+                printf("Loading %d \r", progress);fflush(stdout);
+            }
             locker.unlock();
             if (current == loadProgressTotal ||
                 current * 100 / loadProgressTotal != (current - 1) * 100 / loadProgressTotal) {
@@ -5678,8 +5692,16 @@ V41Bank& v41bank(){static V41Bank b;return b;}
         for (auto &tensorName : serialTensors) {
             totalLoadBytes += safeTensors.itmeDict[tensorName].bytes;
         }
+        const bool hotSplit = std::getenv("FT41_REUSE1") && std::getenv("FT41_REBALANCE");
+        auto estimateWork = [&](const std::string &name) -> long long {
+            // Only schedule the workers here. Never skip a tensor or alter its dtype.
+            if (hotSplit && (name.find(".engram.embed.") != std::string::npos ||
+                (name.compare(0, 7, "layers.") == 0 && name.find(".ffn.experts.") != std::string::npos)))
+                return 16384;
+            return safeTensors.itmeDict.at(name).bytes;
+        };
         for (auto &tensorName : tensors) {
-            totalBytes += safeTensors.itmeDict[tensorName].bytes;
+            totalBytes += estimateWork(tensorName);
             totalLoadBytes += safeTensors.itmeDict[tensorName].bytes;
         }
         ReportModelLoadProgress("weights_load", 0, loadProgressTotal, 0, totalLoadBytes);
@@ -5696,7 +5718,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
                 if (now * threadNum >= totalBytes || start >= tensors.size()) {
                     break;
                 }
-                now += safeTensors.itmeDict[tensors[start]].bytes;
+                now += estimateWork(tensors[start]);
                 start++;
             }
             parts.push_back(std::make_pair(cur, start));
@@ -5732,6 +5754,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
             return ret;
         };
         auto loadSafeTensorRange = [&](int st, int end) {
+                    const auto loadStart = std::chrono::steady_clock::now();
                     for (int i = st; i < end; i++) {
                         auto &tensorName = (*activeTensors)[i];
                         auto &tensor = safeTensors.itmeDict[tensorName];
@@ -6260,6 +6283,10 @@ V41Bank& v41bank(){static V41Bank b;return b;}
 
                         printLoadingProgress(tensor.bytes);
                     }
+                    if (hotSplit && activeTensors == &tensors && st < end) {
+                        std::fprintf(stderr, "[Split41] %d-%d %.3fs\n",st,end,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now()-loadStart).count());
+                    }
         };
 
         activeTensors = &serialTensors;
@@ -6309,6 +6336,7 @@ V41Bank& v41bank(){static V41Bank b;return b;}
             delete threads[i];
         }
         model->OnWeightLoadGroupFinished();
+        checkpoint("weights");
         v41bank().finish();
         model->OnModelWeightsLoaded();
 

@@ -150,7 +150,13 @@ void free_aligned_numa(void*p,size_t){if(p)VirtualFree(p,0,MEM_RELEASE);}
         for (int i = 0; i < this->numaCnt; i++) {
             std::vector<int> workerCpuIds = machineNumaInfo->cpuIds[i];
             if (std::getenv("FASTLLM_NUMAS_DISABLE_LLC_SPREAD") == nullptr) {
-                /* The topology already puts physical cores before SMT siblings. */
+                // Local Windows host: 4 L3 groups per node, 4 physical cores per L3.
+                // Keep the logical siblings in the second half of the vector.
+                if (std::getenv("FT41_SPREAD") && workerCpuIds.size() == 32) {
+                    const auto physicalFirst = workerCpuIds;
+                    for (int j = 0; j < 32; ++j)
+                        workerCpuIds[j] = physicalFirst[(j / 16) * 16 + (j % 4) * 4 + (j % 16) / 4];
+                }
             }
             for (int j = 0; j < per; j++) {
                 this->threadIdToNumaDict[threadIdx] = i;

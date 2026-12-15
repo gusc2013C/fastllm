@@ -2222,24 +2222,29 @@ namespace fastllm {
             uint64_t bytes = 0;
         };
 
-        bool V41FindSafeTensor(const std::string &dir, const std::string &tensorName, V41SafeTensorInfo &info) {
-            // 1. 通过 index 定位文件；没有 index 时尝试 model.safetensors
-            std::vector<std::string> candidates;
-            {
+        struct V41TensorIndex {
+            bool loaded = false;
+            json11::Json index;
+        };
+
+        bool V41FindSafeTensor(const std::string &dir, const std::string &tensorName,
+                               V41SafeTensorInfo &info, V41TensorIndex *cache = nullptr) {
+            V41TensorIndex local;
+            V41TensorIndex &lookup = cache ? *cache : local;
+            if (!lookup.loaded) {
                 std::ifstream fin(dir + "model.safetensors.index.json");
                 if (fin.good()) {
                     std::stringstream ss;
                     ss << fin.rdbuf();
                     std::string err;
                     auto json = json11::Json::parse(ss.str(), err);
-                    if (err.empty()) {
-                        auto file = json["weight_map"][tensorName];
-                        if (file.is_string()) {
-                            candidates.push_back(dir + file.string_value());
-                        }
-                    }
+                    if (err.empty()) lookup.index = json["weight_map"];
                 }
+                lookup.loaded = true;
             }
+            std::vector<std::string> candidates;
+            const auto &file = lookup.index[tensorName];
+            if (file.is_string()) candidates.push_back(dir + file.string_value());
             if (candidates.empty()) {
                 candidates.push_back(dir + "model.safetensors");
             }
@@ -2756,14 +2761,15 @@ namespace fastllm {
             FastllmCudaRuntimeArch() >= 80 &&
             !V41ReferenceMathEnabled() && std::getenv("FASTLLM_DSV41_DUMP_DIR") == nullptr;
 #endif
+        V41TensorIndex projectionIndex;
         auto compactCheckpoint = [&](const std::string &name, bool head) {
             auto dir = weight.dicts.find("model_directory");
             if (!compactProjections || dir == weight.dicts.end()) return false;
             V41SafeTensorInfo source, scale;
-            if (!V41FindSafeTensor(dir->second, name, source) || source.shape.size() != 2) return false;
+            if (!V41FindSafeTensor(dir->second, name, source, &projectionIndex) || source.shape.size() != 2) return false;
             if (head) return source.dtype == "BF16";
             const std::string scaleName = name.substr(0, name.size() - strlen("weight")) + "scale";
-            return source.dtype == "F8_E4M3" && V41FindSafeTensor(dir->second, scaleName, scale) &&
+            return source.dtype == "F8_E4M3" && V41FindSafeTensor(dir->second, scaleName, scale, &projectionIndex) &&
                 (scale.dtype == "F8_E8M0" || scale.dtype == "U8") && scale.shape.size() == 2 &&
                 source.shape[0] == scale.shape[0] * 32 && source.shape[1] == scale.shape[1] * 32;
         };
@@ -7834,6 +7840,8 @@ namespace fastllm {
             int prefillTokens = std::min(8192, GetChunkedPrefillSize());
             if (max_positions > 0) prefillTokens = std::min(prefillTokens, max_positions);
             if (tokensLimit > 0) prefillTokens = std::min(prefillTokens, tokensLimit);
+            if(std::getenv("FT41_REUSE1") && std::getenv("FT41_SHORT_BOOT"))
+                prefillTokens=std::min(prefillTokens,512);
             std::vector<int> sizes;
             if (prefillTokens > 1) sizes.push_back(prefillTokens);
             // Small matrix kernels can differ from the large prefill path.
