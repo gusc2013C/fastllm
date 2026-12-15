@@ -40,6 +40,8 @@
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "devices/cuda/fastllm-v41-engram.h"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/cudaworkspace.h"
 #include "deepseekv41-reference.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
@@ -5911,6 +5913,29 @@ namespace fastllm {
             }
         }
 
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        // Serialized, single-device eager prefill only. Borrow payload slots,
+        // never KV, graph or weight storage. Frame-local owners expire before
+        // the next decode. The cache API rejects an active or shared owner.
+        if (seqlen >= 1024 && seqlen <= 4096 && V41EnvFlagOn("FT41_ELASTIC") &&
+            executionMode == ExecutionMode::Hybrid && !tp && !f.pipeline && !f.prefill &&
+            !graphActive && ws == &f.localWorkspace && f.inputSegments.size() == 1 &&
+            !hasImageTokens && !weights.empty() && weights[0].size() == 770 &&
+            FastllmCudaGetDeviceCount() == 1 && !FastllmCudaGraphIsCapturingFast()) {
+            size_t mib = seqlen <= 2048 ? 1536 : 2560;
+            auto arena = FastllmCudaBorrowMoeWorkspace(weights[0].data(),
+                int(weights[0].size()), mib << 20);
+            if (arena) {
+                for (Data *tmp : {&ws->hiddenStates, &ws->hiddenTemp, &ws->attnInput,
+                        &ws->qr, &ws->qNorm, &ws->q, &ws->kv, &ws->attnOut, &ws->woAOut,
+                        &ws->attnProj, &ws->ffnInput, &ws->ffnOut, &ws->sharedGateup,
+                        &ws->sharedSwiglu, &ws->sharedExpertOut})
+                    tmp->cudaWorkspace = arena;
+                std::fprintf(stderr, "[Elastic41] rows=%d capacity=%zu MiB\n",
+                    seqlen, arena->Capacity() >> 20);
+            } else std::fprintf(stderr, "[Elastic41] unavailable\n");
+        }
+#endif
         // ---- embedding -> hc 份 ----
         // 图模式下这些张量来自常驻工作区，地址必须在两次 decode 之间保持不变。
         Data &hiddenStates = ws->hiddenStates;

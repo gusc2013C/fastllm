@@ -3273,6 +3273,8 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
             std::lock_guard<std::mutex> lock(group->mutex);
             for (const auto &span : leased) for (int slot = span.first; slot < span.second; ++slot)
                 cache->frequency->SetSlotAvailable(slot, true);
+            if (group->layout.deepSeekV41 && std::getenv("FT41_ELASTIC"))
+                std::fprintf(stderr,"[Elastic41] returned, decode slots=%d\n",cache->slots);
         });
     for (const auto &span : leased) {
         for (int slot = span.first; slot < span.second; ++slot)
