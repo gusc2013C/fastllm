@@ -56,9 +56,9 @@ namespace fastllm {
                                 __m512i magnitude = _mm512_and_si512(code, _mm512_set1_epi32(127));
                                 __m512i bits = _mm512_add_epi32(_mm512_slli_epi32(magnitude, 20),
                                     _mm512_set1_epi32(120 << 23));
-                                __m512 small = _mm512_mul_ps(_mm512_cvtepi32_ps(magnitude), _mm512_set1_ps(1.0f/512));
+                                __m512 smallValue = _mm512_mul_ps(_mm512_cvtepi32_ps(magnitude), _mm512_set1_ps(1.0f/512));
                                 bits = _mm512_mask_mov_epi32(bits, _mm512_cmplt_epi32_mask(magnitude, _mm512_set1_epi32(8)),
-                                    _mm512_castps_si512(small));
+                                    _mm512_castps_si512(smallValue));
                                 w = _mm512_castsi512_ps(_mm512_or_si512(bits,
                                     _mm512_slli_epi32(_mm512_and_si512(code, _mm512_set1_epi32(128)), 24)));
                             } else

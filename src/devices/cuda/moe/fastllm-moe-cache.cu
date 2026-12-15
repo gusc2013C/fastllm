@@ -3880,10 +3880,6 @@ static bool ComputeBatchExperts(const fastllm::Data &input, fastllm::Data &activ
         return ComputeScoredFP8Experts(input, activation, layout, view.records, view.routeSlots,
             scores, topk, perExpert, view.routeMap, view.routeCount);
     if (layout.weightType != fastllm::NVFP4_BLOCK_32_E8M0) return false;
-    if (grouped && fastllm::TryCudaTritonMxfp4Grouped(input, activation,
-            view.records, view.routeSlots, view.routeMap, scores, perExpert,
-            view.workspace, view.routeCount, layout.hidden, layout.inter,
-            topk, layout.recordStride, layout.downOffset, layout.swigluLimit, layout.planarMxfp4)) return true;
     using namespace fastllm::cuda::dsv41_cache;
     Gate<true><<<dim3(layout.inter / 32, view.routeCount), 512, 0, cudaStreamPerThread>>>(
         (const __nv_bfloat16 *)input.cudaData, view.routeSlots, view.records, scores,
@@ -5068,6 +5064,8 @@ int V41CacheOption(const char *name, int fallback) {
 #ifdef USE_NUMAS
 namespace { void WaitMailboxMoe(OffloadGroup &group); }
 #include "fastllm-moe-cooperative.cuh"
+#define __atomic_load_n(p,o) ((unsigned)_InterlockedCompareExchange((volatile long*)(p),0,0))
+#define __atomic_store_n(p,v,o) ((void)_InterlockedExchange((volatile long*)(p),(long)(v)))
 #include "fastllm-moe-mailbox.cuh"
 #endif
 #include "fastllm-moe-native-mailbox.cuh"

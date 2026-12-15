@@ -372,7 +372,7 @@ bool TryCooperativeMoe(OffloadGroup &group, DeviceCache &origin, int table,
             allocate(w.scores, FLOAT32, {rows, topk}, w.cudaDevice);
             allocate(w.gate, BFLOAT16, {routes, layout.inter}, w.cudaDevice);
             if (layout.weightType == DATA_GGUF_FORMAT)
-                allocate(w.batchWorkspace, INT8,
+                allocate(w.batchWorkspace, fastllm::INT8,
                     {int(layout.deepSeekV41 ?
                         FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(hidden, layout.inter) :
                         size_t(rows) * (hidden + topk * layout.inter) * sizeof(float))}, w.cudaDevice);

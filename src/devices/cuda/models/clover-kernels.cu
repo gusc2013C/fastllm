@@ -20,7 +20,15 @@
 #include <type_traits>
 #include <algorithm>
 
-namespace {
+
+template<class... Params,class... Args>
+bool Launch89(void (*kernel)(Params...),dim3 grid,dim3 block,size_t shared,cudaStream_t stream,Args... args){
+ return [=](Params... values){
+  void* ptrs[]={ (void*)&values... };
+  return cudaLaunchKernel((const void*)kernel,grid,block,ptrs,shared,stream)==cudaSuccess;
+ }(args...);
+}
+namespace ftCloverInternal {} using namespace ftCloverInternal; namespace ftCloverInternal {
 template<typename T> __device__ T CloverCast(float x);
 template<> __device__ __nv_bfloat16 CloverCast<__nv_bfloat16>(float x) { return __float2bfloat16(x); }
 template<> __device__ __half CloverCast<__half>(float x) { return __float2half_rn(x); }
@@ -545,7 +553,7 @@ bool FastllmCudaCloverPreviewConvImpl(const void *input, const void *history, co
     auto launch = [&](auto indirect) {
         auto tiled = [&](auto tile) {
             constexpr int width = decltype(tile)::value;
-            return Launch<CloverPreviewConv<T, decltype(indirect)::value, width>>(
+            return Launch89(CloverPreviewConv<T, decltype(indirect)::value, width>,
                 dim3((channels + 255) / 256, (tokens + width - 1) / width, batch), 256, 0, Stream(stream),
                 static_cast<const T *>(input), static_cast<const T *>(history),
                 static_cast<const T *>(weight), static_cast<const T *>(rightWeight), slots,
@@ -570,7 +578,7 @@ bool FastllmCudaCloverPreviewGdnImpl(const void *query, const void *key, const v
     if constexpr (std::is_same_v<T, __nv_bfloat16>)
     if ((tokens == 16 || tokens == 32) && CloverPreviewMmaAvailable()) {
         auto launch = [&](auto width, auto indirect) {
-            return Launch<CloverPreviewGdnMma<decltype(width)::value, decltype(indirect)::value>>(
+            return Launch89(CloverPreviewGdnMma<decltype(width)::value, decltype(indirect)::value>,
                 dim3(tokens / 16, valueHeads, batch), 256, 0, Stream(stream),
                 (const T *)query, (const T *)key, (const T *)value,
                 g, state, logitScale, historyBias, historyScale, slots, valid, (T *)output,
@@ -585,7 +593,7 @@ bool FastllmCudaCloverPreviewGdnImpl(const void *query, const void *key, const v
     auto dispatch = [&](auto indirect) {
         auto launch = [&](auto width, auto count) {
             constexpr int queries = decltype(count)::value;
-            return Launch<CloverPreviewGdn<T, decltype(width)::value, queries, decltype(indirect)::value>>(
+            return Launch89(CloverPreviewGdn<T, decltype(width)::value, queries, decltype(indirect)::value>,
                 dim3(tokens / queries, valueHeads, batch), 128, 0, Stream(stream),
                 (const T *)query, (const T *)key, (const T *)value,
                 g, state, logitScale, historyBias, historyScale, slots, valid, (T *)output,
@@ -619,7 +627,7 @@ bool FastllmCudaCloverCausalConvImpl(const void *input, void *history, const voi
     auto dispatch = [&](auto indirect) {
         if ((!caches && !snapshots && tokens >= 128 && channels >= 2048) ||
             (batch > 1 && tokens >= 8 && channels >= 1024)) {
-            if (!Launch<CloverTiledCausalConv<T, decltype(indirect)::value>>(dim3((channels + 255) / 256, (tokens + 7) / 8, batch), 256,
+            if (!Launch89(CloverTiledCausalConv<T, decltype(indirect)::value>, dim3((channels + 255) / 256, (tokens + 7) / 8, batch), 256,
                                                      0, Stream(stream), static_cast<const T *>(input),
                                                      static_cast<const T *>(history),
                                                      static_cast<const T *>(weight),
@@ -627,14 +635,14 @@ bool FastllmCudaCloverCausalConvImpl(const void *input, void *history, const voi
                                                      caches ? *caches : CloverCudaGdnCaches{}))
                 return false;
         } else {
-            if (!Launch<CloverCausalConv<T, decltype(indirect)::value>>(
+            if (!Launch89(CloverCausalConv<T, decltype(indirect)::value>,
                     dim3((channels + 255) / 256, tokens, batch), 256, 0, Stream(stream),
                     static_cast<const T *>(input), static_cast<const T *>(history),
                     static_cast<const T *>(weight), static_cast<T *>(output),
                     static_cast<T *>(snapshots), batch, tokens, channels, caches ? *caches : CloverCudaGdnCaches{}))
                 return false;
         }
-        return Launch<CloverCommitConv<T, decltype(indirect)::value>>(dim3((channels + 255) / 256, batch), 256, 0, Stream(stream),
+        return Launch89(CloverCommitConv<T, decltype(indirect)::value>, dim3((channels + 255) / 256, batch), 256, 0, Stream(stream),
                                               static_cast<const T *>(input),
                                               static_cast<T *>(history), tokens, channels, caches ? *caches : CloverCudaGdnCaches{});
     };
@@ -674,13 +682,13 @@ bool FastllmCudaCloverCausalGdnImpl(const void *query, const void *key, const vo
     auto dispatch = [&](auto indirect) {
         if (workspace && (tokens >= 16 || compactSnapshots) && tokens <= 65535) {
             size_t qk = (size_t)batch * tokens * keyHeads * 128;
-            if (!Launch<CloverPrepareCausalGdn<T>>(dim3(keyHeads, tokens, batch), 32, 0, Stream(stream),
+            if (!Launch89(CloverPrepareCausalGdn<T>, dim3(keyHeads, tokens, batch), 32, 0, Stream(stream),
                                                       (const T *)query, (const T *)key, g,
                                                       workspace, workspace + qk, workspace + 2 * qk, tokens,
                                                       keyHeads, valueHeads, qkStride))
                 return false;
             if (!caches && !snapshots && tokens >= 128 && valueHeads >= 16) {
-                if (!Launch<CloverPrefillGdn<T>>(dim3(8, valueHeads, batch), 128, 0, Stream(stream), workspace,
+                if (!Launch89(CloverPrefillGdn<T>, dim3(8, valueHeads, batch), 128, 0, Stream(stream), workspace,
                                                     (const T *)value, (const T *)beta,
                                                     state, (T *)output, batch, tokens, keyHeads,
                                                     valueHeads, vStride, (float *)nullptr, CloverCudaGdnCaches{}))
@@ -691,7 +699,7 @@ bool FastllmCudaCloverCausalGdnImpl(const void *query, const void *key, const vo
                 // the original FP32 sum tree and every snapshot bit.
                 auto compact = [&](auto group) {
                     constexpr int width = decltype(group)::value;
-                    return Launch<CloverPrefillGdn<T, decltype(indirect)::value, true, width>>(
+                    return Launch89(CloverPrefillGdn<T, decltype(indirect)::value, true, width>,
                         dim3(width, valueHeads, batch), 128, 0, Stream(stream), workspace,
                         (const T *)value, (const T *)beta, state, (T *)output, batch, tokens,
                         keyHeads, valueHeads, vStride, snapshots, caches ? *caches : CloverCudaGdnCaches{});
@@ -699,7 +707,7 @@ bool FastllmCudaCloverCausalGdnImpl(const void *query, const void *key, const vo
                 if (!(FastllmCudaRuntimeArch() == 90 ? compact(std::integral_constant<int, 4>{})
                                                    : compact(std::integral_constant<int, 8>{}))) return false;
             } else {
-                if (!Launch<CloverCausalGdn<T, true, decltype(indirect)::value>>(
+                if (!Launch89(CloverCausalGdn<T, true, decltype(indirect)::value>,
                         dim3(16, valueHeads, batch), 256, 0, Stream(stream), (const T *)query,
                         (const T *)key, (const T *)value, g, (const T *)beta,
                         state, (T *)output, snapshots, batch, tokens, keyHeads, valueHeads, workspace,
@@ -707,7 +715,7 @@ bool FastllmCudaCloverCausalGdnImpl(const void *query, const void *key, const vo
                     return false;
             }
         } else {
-            if (!Launch<CloverCausalGdn<T, false, decltype(indirect)::value>>(
+            if (!Launch89(CloverCausalGdn<T, false, decltype(indirect)::value>,
                     dim3(16, valueHeads, batch), 256, 0, Stream(stream),
                     static_cast<const T *>(query), static_cast<const T *>(key),
                     static_cast<const T *>(value), g, static_cast<const T *>(beta), state,
@@ -720,7 +728,7 @@ bool FastllmCudaCloverCausalGdnImpl(const void *query, const void *key, const vo
     return caches ? dispatch(std::true_type{}) : dispatch(std::false_type{});
 }
 
-namespace {
+namespace ftCloverInternal {} using namespace ftCloverInternal; namespace ftCloverInternal {
 template<typename T>
 __global__ void CloverRotary(T *input, int heads, int dim,
         int rotaryDim, int position, float theta) {
@@ -847,7 +855,7 @@ bool FastllmCudaCloverRotaryImpl(void *input, int tokens, int heads, int dim, in
     if (!input || tokens < 1 || tokens > 65535 || heads < 1 || rotaryDim < 2 || rotaryDim > dim ||
         rotaryDim % 2 || position < 0 || theta <= 0.f)
         return false;
-    return Launch<CloverRotary<T>>(dim3((heads * rotaryDim / 2 + 255) / 256, tokens), 256, 0,
+    return Launch89(CloverRotary<T>, dim3((heads * rotaryDim / 2 + 255) / 256, tokens), 256, 0,
                                       stream ? (cudaStream_t)stream : cudaStreamPerThread,
                                       (T *)input, heads, dim, rotaryDim, position, theta);
 }
@@ -862,7 +870,7 @@ bool FastllmCudaCloverPrepareAttentionImpl(const void *qgate, const void *key, c
         rotaryDim % 2 || position < 0 || theta <= 0.f || eps <= 0.f ||
         qkvStride < 0 || (qkvStride && (qkvStride < (queryHeads + keyHeads) * 512 || !value)) ||
         (!qkvStride && value)) return false;
-    return Launch<CloverPrepareAttention<T>>(dim3(queryHeads + keyHeads, tokens), 256, 0, Stream(stream),
+    return Launch89(CloverPrepareAttention<T>, dim3(queryHeads + keyHeads, tokens), 256, 0, Stream(stream),
         (const T *)qgate, (const T *)key, qWeight, kWeight,
         (T *)query, (T *)normalizedKey, (T *)gate,
         queryHeads, keyHeads, rotaryDim, position, theta, eps, qkvStride, (T *)value, CloverCudaAttentionCaches{});
@@ -877,7 +885,7 @@ bool PrepareAttentionBatch(const void *qkv, const float *qWeight, const float *k
         rotaryDim % 2 || theta <= 0.f || eps <= 0.f) return false;
     for (int b = 0; b < batch; ++b)
         if (!caches.key[b] || !caches.value[b] || caches.position[b] < 0) return false;
-    return Launch<CloverPrepareAttention<T, true>>(dim3(queryHeads + keyHeads, tokens, batch),
+    return Launch89(CloverPrepareAttention<T, true>, dim3(queryHeads + keyHeads, tokens, batch),
         256, 0, Stream(stream), (const T *)qkv, (const T *)qkv + queryHeads * 512,
         qWeight, kWeight, (T *)query, (T *)nullptr, (T *)gate, queryHeads, keyHeads,
         rotaryDim, 0, theta, eps, (queryHeads + keyHeads) * 512, (T *)nullptr, caches);
@@ -907,7 +915,7 @@ bool FastllmCudaCloverRouteImpl(const void *logits, int *indices, float *scores,
         stream, std::is_same_v<T, __half>);
 }
 
-namespace {
+namespace ftCloverInternal {} using namespace ftCloverInternal; namespace ftCloverInternal {
 struct CloverSamplingBatch {
     static constexpr int Capacity = 32;
     CloverCudaSamplingRequest requests[Capacity];
@@ -1034,10 +1042,10 @@ bool FastllmCudaCloverPenalize(float *logits, const int *counts, const int *stop
     CloverCudaSamplingRequest request;
     request.logits = logits; request.counts = counts; request.stops = stops;
     request.numStops = numStops; request.rowBias = rowBias; request.penalty = penalty;
-    return Launch<CloverPenalizeLogits<CloverCudaSamplingRequest>>(
+    return Launch89(CloverPenalizeLogits<CloverCudaSamplingRequest>,
         dim3((vocab + 255) / 256, rows), 256, 0, Stream(stream), request, vocab);
 }
-namespace {
+namespace ftCloverInternal {} using namespace ftCloverInternal; namespace ftCloverInternal {
 // Each row has a global summary followed by one partial per 8192 logits.
 struct CloverStatsTile {
     float maximum;
@@ -1169,19 +1177,19 @@ static bool CloverTokenStatsLaunch(const Params &params, int batch, int rows, in
         bool confidence, bool entropy, void *stream, bool split) {
     auto s = Stream(stream);
     if (!split)
-        return Launch<CloverSummarizeLogits<Params>>(dim3(rows, 1, batch), 256, 0, s, params, rows, vocab);
+        return Launch89(CloverSummarizeLogits<Params>, dim3(rows, 1, batch), 256, 0, s, params, rows, vocab);
     int tiles = (vocab - 1) / 8192 + 1;
-    if (!Launch<CloverStatsMaxTiles<Params, Penalize>>(dim3(tiles, rows, batch), 256, 0, s, params, vocab, tiles) ||
-        !Launch<CloverStatsMergeMax<Params>>(dim3(rows, 1, batch), 256, 0, s, params, rows, vocab, tiles))
+    if (!Launch89(CloverStatsMaxTiles<Params, Penalize>, dim3(tiles, rows, batch), 256, 0, s, params, vocab, tiles) ||
+        !Launch89(CloverStatsMergeMax<Params>, dim3(rows, 1, batch), 256, 0, s, params, rows, vocab, tiles))
         return false;
     if (confidence || entropy) {
-        if (!Launch<CloverStatsSumTiles<false, Params>>(dim3(tiles, rows, batch), 256, 0, s, params, vocab, tiles) ||
-            !Launch<CloverStatsMergeSum<false, Params>>(dim3(rows, 1, batch), 256, 0, s, params, rows, vocab, tiles))
+        if (!Launch89(CloverStatsSumTiles<false, Params>, dim3(tiles, rows, batch), 256, 0, s, params, vocab, tiles) ||
+            !Launch89(CloverStatsMergeSum<false, Params>, dim3(rows, 1, batch), 256, 0, s, params, rows, vocab, tiles))
             return false;
     }
     if (entropy) {
-        if (!Launch<CloverStatsSumTiles<true, Params>>(dim3(tiles, rows, batch), 256, 0, s, params, vocab, tiles) ||
-            !Launch<CloverStatsMergeSum<true, Params>>(dim3(rows, 1, batch), 256, 0, s, params, rows, vocab, tiles))
+        if (!Launch89(CloverStatsSumTiles<true, Params>, dim3(tiles, rows, batch), 256, 0, s, params, vocab, tiles) ||
+            !Launch89(CloverStatsMergeSum<true, Params>, dim3(rows, 1, batch), 256, 0, s, params, rows, vocab, tiles))
             return false;
     }
     return cudaGetLastError() == cudaSuccess;
@@ -1226,7 +1234,7 @@ bool FastllmCudaCloverSampleBatch(const CloverCudaSamplingRequest *requests,
         }
         // Large-vocabulary argmax consumes each penalized value immediately;
         // write it back for confidence/entropy and the eventual bonus sampler.
-        if (!split && !Launch<CloverPenalizeLogits<CloverSamplingBatch>>(
+        if (!split && !Launch89(CloverPenalizeLogits<CloverSamplingBatch>,
                 dim3((vocab + 255) / 256, rows, count), 256, 0, Stream(stream), params, vocab)) return false;
         if (!CloverTokenStatsLaunch<CloverSamplingBatch, true>(params, count, rows, vocab,
                 confidence, entropy, stream, split)) return false;
@@ -1234,7 +1242,7 @@ bool FastllmCudaCloverSampleBatch(const CloverCudaSamplingRequest *requests,
     return true;
 }
 
-namespace {
+namespace ftCloverInternal {} using namespace ftCloverInternal; namespace ftCloverInternal {
 template<typename T, int Vector = 1>
 __global__ void CloverUnpackGdn(const T *input, const float *aLog, const float *bias,
         T *qkv, T *z, float *g, T *beta,
@@ -1276,12 +1284,12 @@ bool FastllmCudaCloverUnpackGdnImpl(const void *input, const float *aLog, const 
         ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(qkv) |
           reinterpret_cast<uintptr_t>(z)) &
          15) == 0) {
-        if (!Launch<CloverUnpackGdn<T, 8>>(dim3((width / 8 + 255) / 256, rows), 256, 0, Stream(stream),
+        if (!Launch89(CloverUnpackGdn<T, 8>, dim3((width / 8 + 255) / 256, rows), 256, 0, Stream(stream),
                                               (const T *)input, aLog, bias, (T *)qkv,
                                               (T *)z, g, (T *)beta, channels, heads))
             return false;
     } else {
-        if (!Launch<CloverUnpackGdn<T, 1>>(dim3((width + 255) / 256, rows), 256, 0, Stream(stream),
+        if (!Launch89(CloverUnpackGdn<T, 1>, dim3((width + 255) / 256, rows), 256, 0, Stream(stream),
                                               (const T *)input, aLog, bias, (T *)qkv,
                                               (T *)z, g, (T *)beta, channels, heads))
             return false;
@@ -1333,7 +1341,7 @@ bool FastllmCudaCloverRestoreGdn(const CloverCudaGdnCaches &records, int count,
         if (!records.state[i] || !records.stateSnapshots[i] ||
             ((reinterpret_cast<uintptr_t>(records.state[i]) |
               reinterpret_cast<uintptr_t>(records.stateSnapshots[i])) & 15)) return false;
-    return Launch<CloverRestoreGdn>(dim3(valueHeads * 4, count), 256, 0,
+    return Launch89(CloverRestoreGdn, dim3(valueHeads * 4, count), 256, 0,
         Stream(stream), records, accepted, keyHeads, valueHeads);
 }
 
