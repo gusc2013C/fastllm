@@ -77,9 +77,185 @@
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+// Read large, immutable weight slices without competing with mapped Engram
+// pages in the Windows file cache. The caller closes the FILE after this call.
+size_t ReadWeightSlice(void *dst, size_t bytes, FILE *stream) {
+    static const bool enabled = std::getenv("FT41_DIRECT_WEIGHTS") != nullptr;
+    if (!stream) return 0;
+    if (!enabled || bytes < 131072) return std::fread(dst, 1, bytes, stream);
+    constexpr size_t block = 4u << 20;
+    constexpr size_t alignment = 4096;
+    struct Scratch {
+        void *data = VirtualAlloc(nullptr, block, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        ~Scratch() { if (data) VirtualFree(data, 0, MEM_RELEASE); }
+    };
+    static thread_local Scratch scratch;
+    const auto start = _ftelli64(stream);
+    if (!scratch.data || start < 0) return std::fread(dst, 1, bytes, stream);
+    auto h = ReOpenFile(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream))),
+                        GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_FLAG_NO_BUFFERING);
+    if (h == INVALID_HANDLE_VALUE) return std::fread(dst, 1, bytes, stream);
+    size_t skip = size_t(start % alignment);
+    LARGE_INTEGER pos;
+    pos.QuadPart = start - skip;
+    size_t copied = 0;
+    if (SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+        while (copied < bytes) {
+            size_t take = (bytes - copied < block - skip) ? bytes - copied : block - skip;
+            DWORD want = DWORD((take + skip + alignment - 1) & ~(alignment - 1));
+            DWORD got = 0;
+            if (!ReadFile(h, scratch.data, want, &got, nullptr) || got < take + skip) break;
+            std::memcpy(static_cast<unsigned char *>(dst) + copied,
+                        static_cast<unsigned char *>(scratch.data) + skip, take);
+            copied += take;
+            skip = 0;
+        }
+    }
+    CloseHandle(h);
+    if (copied != bytes) return std::fread(dst, 1, bytes, stream);
+    static const bool traced = [] { std::fprintf(stderr, "[FT41] Direct weight reads active.\n"); return true; }();
+    (void)traced;
+    return bytes;
+}
+}
+#else
+#define ReadWeightSlice(dst, bytes, stream) fread(dst, 1, bytes, stream)
+#endif
+
+
 namespace fastllm {
 #if defined(USE_NUMAS)
     void RegisterNumas(fastllm::Data *data, std::string weightType);
+
+// Local Windows V4.1-1214 fast restart ABI 1. Mappings are owned by a separate
+// same-session process. Never persist pointers, CUDA objects or request state.
+namespace {
+struct V41Bank {
+    static constexpr size_t experts=384*40, head=4ull<<20;
+    static constexpr size_t unit=5120ull*2304/32*17/4;
+    struct Entry { int bk,bm,axis,group,cnt; unsigned magic,complete; };
+    unsigned char *views[4]={};
+    Entry *entry=nullptr;
+    bool warm=false,used=false;
+    int saved=0;std::atomic<int> restored{0};
+    std::thread readers[2];
+    std::chrono::steady_clock::time_point start;
+    V41Bank() {
+        auto *prefix=std::getenv("FT41_BANK1");
+        if(!prefix || !*prefix) return;
+        warm=std::getenv("FT41_REUSE1")!=nullptr;
+        for(int i=0;i<4;++i) {
+            auto name=std::string(prefix)+std::to_string(i);
+            DWORD access=warm?FILE_MAP_READ:FILE_MAP_WRITE;
+            HANDLE h=OpenFileMappingA(access,FALSE,name.c_str());
+            if(!h) throw std::runtime_error("V41 mapping unavailable");
+            views[i]=(unsigned char*)MapViewOfFileExNuma(h,access,0,0,head+experts*3*unit,nullptr,i);
+            CloseHandle(h);
+            if(!views[i]) throw std::runtime_error("V41 mapping view failed");
+        }
+        entry=reinterpret_cast<Entry*>(views[0]+4096);
+        if(warm) {
+            if(*reinterpret_cast<unsigned*>(views[0])!=0x41313134u) throw std::runtime_error("V41 bank incomplete");
+            for(int i=0;i<2*experts;++i) if(entry[i].complete!=1)
+                throw std::runtime_error("V41 expert metadata incomplete");
+        }else if(*reinterpret_cast<unsigned*>(views[0])) throw std::runtime_error("V41 cache not empty");
+        used=true;
+        if(warm){
+            start=std::chrono::steady_clock::now();
+            for(int tid=0;tid<2;++tid) readers[tid]=std::thread([this,tid](){
+                for(int n=tid;n<4;n+=2){
+                    volatile const unsigned char *view=views[n];
+                    for(size_t off=0;off<head+experts*3*unit;off+=4096)(void)view[off];
+                }
+            });
+        }
+        std::fprintf(stderr,"[Bank41] %s attached, four NUMA views\n",warm?"reuse":"populate");
+    }
+    int index(const std::string &s, bool raw=false) const {
+        if(!used || s.compare(0,7,"layers.")) return -1;
+        int l=-1,e=-1,n=-1;
+        if(std::sscanf(s.c_str(),"layers.%d.ffn.experts.%d",&l,&e)!=2 ||
+           l<0 || l>=40 || e<0 || e>=384) return -1;
+        auto key="layers."+std::to_string(l)+".ffn.experts."+std::to_string(e)+".";
+        if(s.compare(0,key.size(),key))return -1;
+        auto part=s.substr(key.size());
+        if(part=="w2.weight")return 2*(l*384+e)+1;
+        if(part=="gateup.weight" || (raw && (part=="w1.weight" || part=="w3.weight"))) return 2*(l*384+e);
+        return -1;
+    }
+    unsigned char *ptr(int id,int node) const {
+        return views[node]+head+(3*(id/2)+2*(id%2))*unit;
+    }
+    void require(bool ok,const char *msg) {
+        if(!ok) {std::fprintf(stderr,"[Bank41] invalid %s\n",msg); std::fflush(stderr); std::abort();}
+    }
+    void load(Data &w,int id,bool merged){
+        Entry &r=entry[id];
+        require(w.dims.size()==2 && w.dims[0]==(id%2?5120:(merged?4608:2304)) &&
+                w.dims[1]==(id%2?2304:5120),"shape");
+        w.blockK=r.bk;w.blockM=r.bm;w.perChannelAxis=r.axis;w.group=r.group;w.groupCnt=r.cnt;
+        w.dataType=DataType::NVFP4;
+        if(!merged && !(id%2))return;
+        w.dataType=DataType::NVFP4_BLOCK_32_E8M0;
+        w.numasNVFP4AllScalesFuseMagic=r.magic!=0;
+        w.isPinned=false;
+        w.numasData.resize(4);
+        for(int i=0;i<4;++i)w.numasData[i]=ptr(id,i);
+        w.expansionBytes=w.GetBytes();
+        w.weightSum.resize(1);
+        require(w.expansionBytes==4*unit*(id%2?1:2),"bytes");
+        ++restored;
+    }
+    void store(const std::string &name,Data &w) {
+        int id=index(name);
+        if(id<0 || warm)return;
+        if(w.dataType!=DataType::NVFP4_BLOCK_32_E8M0 || w.numasData.size()!=4 || w.isPinned ||
+            w.dims.size()!=2 || w.dims[0]!=(id%2?5120:4608) || w.dims[1]!=(id%2?2304:5120)) {
+            if(!saved) std::fprintf(stderr,"[Bank41] unexpected %s type %d nodes %d pin %d\n",name.c_str(),int(w.dataType),int(w.numasData.size()),int(w.isPinned));
+            return;
+        }
+        const size_t bytes=unit*(id%2?1:2);
+        require(!entry[id].complete && w.GetBytes()==4*bytes,"store");
+        for(int i=0;i<4;++i){
+            MEMORY_BASIC_INFORMATION q{};
+            if(!VirtualQuery(w.numasData[i],&q,sizeof(q)) || q.Type!=MEM_PRIVATE ||
+               q.AllocationBase!=w.numasData[i] || q.RegionSize<bytes)return;
+        }
+        for(int i=0;i<4;++i){
+            auto *d=ptr(id,i);
+            std::memcpy(d,w.numasData[i],bytes);
+            require(VirtualFree(w.numasData[i],0,MEM_RELEASE)!=0,"free");
+            w.numasData[i]=d;
+        }
+        entry[id]={w.blockK,w.blockM,w.perChannelAxis,w.group,w.groupCnt,unsigned(w.numasNVFP4AllScalesFuseMagic),1};
+        if((++saved%4096)==0 || saved==1)std::fprintf(stderr,"[Bank41] stored %d\n",saved);
+    }
+    void joinViews(){
+        for(auto &t:readers)if(t.joinable())t.join();
+    }
+    ~V41Bank(){joinViews();}
+    void finish(){
+        joinViews();
+        if(warm)std::fprintf(stderr,"[Bank41] views and loader ready %.2fs\n",std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+        if(!used)return;
+        std::fprintf(stderr,"[Bank41] stored=%d reused=%d expected=%d\n",saved,restored.load(),int(experts*2));
+        if(warm) require(restored==2*experts,"reuse count");
+        if(!warm && saved==2*experts)InterlockedExchange((volatile LONG*)views[0],0x41313134);
+    }
+};
+V41Bank& v41bank(){static V41Bank b;return b;}
+}
+
+
 #endif
     extern BF16ToFP16Manager bf16tofp16;
 
@@ -1367,7 +1543,7 @@ namespace fastllm {
 #else
                 fseek(fi, this->data_offsets[0], 0);
 #endif
-                size_t ret = fread(buffer, 1, this->bytes, fi);
+                size_t ret = ReadWeightSlice(buffer, this->bytes, fi);
                 fclose(fi);
                 AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
                                 "CreateBufferWithScale error: scaled data bytes mismatch.");
@@ -1381,7 +1557,7 @@ namespace fastllm {
 #else
                     fseek(fs, scale.data_offsets[0], 0);
 #endif
-                    ret = fread(buffer + dataBytes, 1, scale.bytes, fs);
+                    ret = ReadWeightSlice(buffer + dataBytes, scale.bytes, fs);
                     fclose(fs);
                     AssertInFastLLM(ret == scale.bytes,
                                     "CreateBufferWithScale error: read NVFP4 scale failed.");
@@ -1409,7 +1585,7 @@ namespace fastllm {
                 fseek(fi, this->data_offsets[0], 0);
     #endif
                 uint8_t *ori = new uint8_t[this->bytes];
-                ret = fread(ori, 1, this->bytes, fi);
+                ret = ReadWeightSlice(ori, this->bytes, fi);
                 for (int bi = 0; bi < ns; bi++) {
                     for (int bj = 0; bj < ms; bj++) {
                         float curScale = isScalarScale ?
@@ -1718,7 +1894,7 @@ namespace fastllm {
             if (this->dtype == "fastllm") {
                 ClearBuffer();
                 buffer = new uint8_t[this->bytes];
-                ret = fread(buffer, 1, this->bytes, fi);
+                ret = ReadWeightSlice(buffer, this->bytes, fi);
                 fclose(fi);
                 return;
             } else if (this->dtype == "F8_E4M3") {
@@ -1785,10 +1961,10 @@ namespace fastllm {
             ClearBuffer();
             buffer = new uint8_t[(size_t)len * unitSize];
             if (dstType == srcType) {
-                ret = fread(buffer, 1, this->bytes, fi);
+                ret = ReadWeightSlice(buffer, this->bytes, fi);
             } else {
                 uint8_t *ori = new uint8_t[this->bytes];
-                ret = fread(ori, 1, this->bytes, fi);
+                ret = ReadWeightSlice(ori, this->bytes, fi);
                 ConvertDataType(ori, srcType, buffer, dstType, len);
                 delete[] ori;
             }
@@ -4984,6 +5160,7 @@ namespace fastllm {
                                                     DataType linearDataType, int groupCnt, bool skipTokenizer, const std::string &modelConfig,
                                                     const std::string &loraPath, bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
                                                     const std::string &dtypeConfigString, const ContextOptions &contextOptions) {
+        if (std::getenv("FT41_REUSE1")) (void)v41bank();
         if (moeGroupCnt == -1) {
             moeGroupCnt = groupCnt;
         }
@@ -5681,7 +5858,12 @@ namespace fastllm {
                             WeightType diskLazyWeightType = GetDiskLazyWeightType(
                                 model, weightName, tensor.bytes, mergeIndex);
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
-                            if (diskLazyWeight) {
+                            auto &bank=v41bank();
+                            int bankId=bank.warm ? bank.index(weightName,true) : -1;
+                            if(bankId>=0){
+                                bank.require(!diskLazyWeight && loraDicts.empty(),"loader mode");
+                                bank.load(*destinationWeight,bankId,false);
+                            } else if (diskLazyWeight) {
                                 if (packedInt4Info.isAffine) {
                                     ErrorInFastLLM(
                                         "Disk device does not support compressed-tensors asymmetric INT4 lazy weights yet: " +
@@ -5985,7 +6167,11 @@ namespace fastllm {
                                         mergeData.blockK = model->weight[input0].blockK;
                                         mergeData.blockM = model->weight[input0].blockM;
 
-                                        if (AllInputsAreDiskWeights(model->weight.weight, it.inputs)) {
+                                        int mergedId=bank.warm ? bank.index(mergeName) : -1;
+                                        if(mergedId>=0){
+                                            bank.load(mergeData,mergedId,true);
+                                            model->MoveSpecialWeightToCudaIfNeeded(mergeName, mergeData);
+                                        } else if (AllInputsAreDiskWeights(model->weight.weight, it.inputs)) {
                                             MergeDiskWeightMeta(model->weight.weight, it.inputs, mergeData);
                                         } else {
                                             mergeData.Allocate();
@@ -6021,6 +6207,7 @@ namespace fastllm {
                                                 if (model->ShouldRegisterSpecialWeightForDeviceType(mergeName, "numa")) {
                                                     mergeData.weightSum.resize(1);
                                                     RegisterNumas(&mergeData, it.type);
+                                                    bank.store(mergeName,mergeData);
                                                 }
                                             } catch (...) {
                                             }
@@ -6054,7 +6241,10 @@ namespace fastllm {
                                     auto weightIt = model->weight.weight.find(weightName);
                                     if (weightIt != model->weight.weight.end()) {
                                         weightIt->second.weightSum.resize(1);
-                                        RegisterNumas(&weightIt->second, model->specialWeights[weightName]);
+                                                    if(bankId<0){
+                                            RegisterNumas(&weightIt->second, model->specialWeights[weightName]);
+                                                        bank.store(weightName,weightIt->second);
+                                                    }
                                     }
                                 }
                             } catch (...) {
@@ -6119,6 +6309,7 @@ namespace fastllm {
             delete threads[i];
         }
         model->OnWeightLoadGroupFinished();
+        v41bank().finish();
         model->OnModelWeightsLoaded();
 
         printf("\n");
