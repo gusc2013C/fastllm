@@ -1,5 +1,4 @@
-#include "numa.h"
-#include "numaif.h"
+#pragma once
 #include "fastllm.h"
 
 namespace fastllm {

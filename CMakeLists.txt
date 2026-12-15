@@ -854,7 +854,7 @@ if (USE_NUMAS)
     add_compile_definitions(USE_NUMAS)
     set(FASTLLM_CXX_SOURCES ${FASTLLM_CXX_SOURCES} src/devices/numas/numasdevice.cpp src/devices/numas/numas.cpp)
     include_directories(include/devices/numas)
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} numa)
+    set_source_files_properties(src/devices/cuda/models/clover-kernels.cu PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Od,/Zc:twoPhase-")
 endif()
 
 if (USE_TOPS) # For suiyuan

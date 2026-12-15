@@ -2,7 +2,7 @@
 // Created by huangyuyang on 10/15/24.
 //
 
-#include <sys/mman.h>
+
 #include <fcntl.h>
 
 #include "devices/numas/numasdevice.h"
@@ -38,8 +38,8 @@
 #include <numeric>
 #include <fstream>
 #ifdef __linux__
-#include <pthread.h>
-#include <sched.h>
+#include "win_affinity.h"
+
 #endif
 
 #ifdef __aarch64__
@@ -5220,7 +5220,7 @@ namespace fastllm {
         
         // 为每个线程分配任务状态
         for (int i = 0; i < numaConfig->threads; i++) {
-            taskStates[i] = new (std::align_val_t{64}) TaskState();
+            taskStates[i] = new TaskState();
             taskStates[i]->curr.store(0, std::memory_order_relaxed);
             taskStates[i]->end = 0;
             taskStates[i]->completed.store(false, std::memory_order_relaxed);
