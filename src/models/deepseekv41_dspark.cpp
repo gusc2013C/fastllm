@@ -2235,7 +2235,8 @@ namespace fastllm {
         DsRopeParams windowRope = {qk_rope_head_dim, rope_base, 0, rope_factor,
                                    rope_scaling_beta_fast, rope_scaling_beta_slow};
 
-        const int tableRows = window_size + block, width = valid + block - 1;
+        const int tableRows = window_size + block;
+        int width = valid + block - 1;
         Data embedded, preMix, cmpIdxHost, cmpIdx;
         bool inputsPrepared = false;
         auto prepareInputs = [&]() {
@@ -2353,6 +2354,17 @@ namespace fastllm {
             fusedMarkovAllowed && (!randomDraft || sampledMarkov) &&
             (residentDraft || hybridDraft || diskDraft || v41DsparkTpDevices.size() > 1) &&
             !DsEnvFlag("FASTLLM_DSV41_DISABLE_CUDA_ROUTE") && !DsEnvFlag("FASTLLM_DISABLE_NCCL");
+        // The SM89 BF16 gather has 64 candidates per MMA tile including
+        // the self row. Pad only the final tile with masked (-1) indices.
+        // Preserve the original tile count, order, positions and softmax.
+        static const bool reusePartial = DsEnvFlag("FT41_DRAFT_TILES");
+        if (reusePartial && graphEligible && valid < window_size &&
+            v41DsparkTpDevices.empty() && residentDraft && block == 5 &&
+            window_size == 128 && FastllmCudaRuntimeArch() == 89 &&
+            !DsEnvFlag("FASTLLM_DSV41_LEGACY_ATTN") &&
+            !DsEnvFlag("FASTLLM_DSV41_REFERENCE_MATH")) {
+            width = std::min(((width + 64) / 64) * 64 - 1, tableRows - 1);
+        }
         if (graphEligible && randomDraft) prepareProposalProbs(FastllmCudaGetDevice(), vocab);
         const Data &embedding = weight["embed.weight"];
         const bool deviceInputs = graphEligible && valid == window_size && embedding.dataType == DataType::BFLOAT16 &&
