@@ -7710,9 +7710,15 @@ namespace fastllm {
         }
         const bool useDeepSeekV4PostOps = useDeepSeekV4LargeFast || quantizedPrepareBlock;
         const bool skipRedundantCrossSwiglu = useDeepSeekV4PostOps || fp8EagerMode || bf16ExpertMode;
+        // V4.1 verifier routes use independent 32-value FP8 activation
+        // blocks. A 2304-wide intermediate on four nodes gives 576
+        // columns per worker group, aligned to 32 but not to 128.
+        const int prepareAlignment =
+            perRouteOutput != nullptr && activationQuantBlock == 32 &&
+            downInputDataType == DataType::BFLOAT16 ? 32 : 128;
         const bool useParallelDeepSeekV4Prepare =
             quantizedPrepareBlock || (useDeepSeekV4LargeFast &&
-                             interDim % (128 * numaConfig->numaCnt) == 0);
+                             interDim % (prepareAlignment * numaConfig->numaCnt) == 0);
         const bool useParallelDeepSeekV4Store =
             useDeepSeekV4PostOps || (fp8EagerMode && bs >= 8);
 

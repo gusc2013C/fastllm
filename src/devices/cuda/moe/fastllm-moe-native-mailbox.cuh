@@ -550,7 +550,11 @@ struct NativeMoeMailbox {
         for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
             if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
         cache.frequency->Observe(w.table * layout.experts, box.ids, w.routes);
-        w.staged = std::min(kMaxTopK, w.cost.SelectMisses(missed.size(), w.hits, reuse.data()));
+        // Optional for bandwidth-limited V4.1 verification. Keep resident hits
+        // on CUDA and run cache misses on NUMA without per-step weight DMA.
+        static const bool cpuMisses = std::getenv("FT41_CPU_MISSES") != nullptr;
+        w.staged = cpuMisses && layout.deepSeekV41 && group.cpuDecodeReady && !w.standard
+            ? 0 : std::min(kMaxTopK, w.cost.SelectMisses(missed.size(), w.hits, reuse.data()));
         w.stagedRoutes = 0;
         for (int i = 0; i < w.staged; ++i) {
             box.stagedExperts[i] = missed[i]; box.stagedSlots[i] = i;
