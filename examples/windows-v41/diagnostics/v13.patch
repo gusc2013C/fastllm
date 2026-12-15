@@ -1,0 +1,196 @@
+--- a/src/models/deepseekv41_dspark.cpp
++++ b/src/models/deepseekv41_dspark.cpp
+@@ -69,6 +69,8 @@
+ #include <sstream>
+
+ namespace fastllm {
++    std::atomic<int> v41Mode13{0};
++
+     // Per-request inputs and outputs have stable addresses. Temporary tensors
+     // created while capturing are owned by the graph allocator until teardown.
+     struct DeepSeekV41DsparkWorkspace {
+@@ -1688,7 +1690,9 @@
+         int count = generated;
+         if (v41DsparkConfidenceThreshold > 0.0f && (int)dspark.confidence.size() >= count) {
+             for (int i = 0; i < count; i++) {
+-                if (dspark.confidence[i] < v41DsparkConfidenceThreshold) {
++                const int variant=v41Mode13.load() & 6;
++                const float limit=variant==2 ? .35f : (variant==4 ? .65f : (variant==6 ? .8f : v41DsparkConfidenceThreshold));
++                if (dspark.confidence[i] < limit) {
+                     count = i;
+                     break;
+                 }
+@@ -1833,9 +1837,22 @@
+             }
+         }
+
++        if(seqlen>1) {
++            if(auto fp=std::fopen("mode13.txt","r")){
++                int mode=0;
++                if(std::fscanf(fp,"%d",&mode)==1 && mode>=0 && mode<=7) v41Mode13.store(mode);
++                std::fclose(fp);
++            }
++        }
++        const double v41Start=DsNowMs();
++        auto reportV41=[&](int accepted,double targetMs){
++            if(seqlen==1 && startPos>0)std::fprintf(stderr,
++                "[Step13] %d %d %d %.3f %.3f\n",v41Mode13.load(),drafts,accepted,targetMs,DsNowMs()-v41Start);
++        };
+         const double forwardStart = DsTick();
+         std::vector<int> ret = ForwardSegments(segments, *idsPtr, inputEmbeds, imageMask, generationConfigs,
+                                                lastTokens, retLogits, samplingPastKeyValues);
++        const double targetTime=DsNowMs()-v41Start;
+         const double forwardMs = DsElapsed(forwardStart);
+         // 单请求单 token 的普通前向：与校验前向对照，差值就是多校验 N 个候选的边际代价
+         if (drafts == 0 && numSegments == 1 && seqlen == 1 && active[0]) {
+@@ -1870,6 +1887,7 @@
+             const bool stopped = anchor == eos_token_id || eos_token_ids.count(anchor) ||
+                 generationConfigs[0].stop_token_ids.count(anchor);
+             DsparkAdvance(state, scratch, startPos, startPos + commitCount, stopped ? -1 : anchor, generationConfigs[0]);
++            reportV41(accepted,targetTime);
+             segments[0].seqlen = 1;
+             return ret;
+         }
+@@ -1884,6 +1902,7 @@
+             DsparkAdvance(*segments[i].state, scratches[i], segments[i].startPos,
+                           segments[i].startPos + segments[i].seqlen, anchor, generationConfigs[i]);
+         }
++        reportV41(0,targetTime);
+         return ret;
+     }
+
+--- a/src/devices/cuda/moe/fastllm-moe-cache.cu
++++ b/src/devices/cuda/moe/fastllm-moe-cache.cu
+@@ -35,6 +35,7 @@
+
+ #include <algorithm>
+ #include <atomic>
++namespace fastllm { extern std::atomic<int> v41Mode13; }
+ #include <climits>
+ #include <chrono>
+ #include <condition_variable>
+@@ -4827,6 +4828,7 @@
+             4*largest*budget->uploadUsPerByte);
+         budget->maxBytes=uint64_t(cache.frequencyCreditUs/budget->uploadUsPerByte);
+     }
++    const double before13=HybridNowUs();
+     const auto admissions = cache.frequency->EndStep(budget);
+     if (admissions.empty()) return 0;
+     int previousDevice = -1;
+@@ -4984,6 +4986,7 @@
+     // GetDeviceCache also installs this dependency in captured cache users.
+     checkCudaErrors("MoE global admission fence", cudaEventRecord(cache.admissionDone, stream));
+     checkCudaErrors("MoE admission restore device", cudaSetDevice(previousDevice));
++    std::fprintf(stderr,"[Adm13] %d %.3f\n",count,(HybridNowUs()-before13)*.001);
+     return count;
+ }
+
+--- a/src/devices/cuda/moe/fastllm-moe-native-mailbox.cuh
++++ b/src/devices/cuda/moe/fastllm-moe-native-mailbox.cuh
+@@ -11,6 +11,8 @@
+ constexpr int kNativeMoeMaxRows = 32;
+ constexpr int kNativeMoeMaxRoutes = kNativeMoeMaxRows * kMaxTopK;
+ struct NativeMoeControl {
++    alignas(64) unsigned long long gpuWaitNs;
++    alignas(64) double cpuWorkUs, cpuPollUs;
+     alignas(64) unsigned published = 0;
+     alignas(64) unsigned computed = 0;
+     alignas(64) unsigned planned = 0;
+@@ -180,7 +182,9 @@
+ // Full replay waits only for CPU arithmetic: its producer submits no CUDA.
+ // One thread avoids issuing the same host-memory acquire from every Reduce CTA.
+ // Keep this as an explicit graph node so profiling separates waiting from math.
+-__global__ void WaitNativeMoe(const unsigned *ready) {
++__global__ void WaitNativeMoe(const unsigned *ready, unsigned long long *probe=nullptr) {
++    unsigned long long t0,t1;
++    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0) :: "memory");
+     unsigned value;
+     do {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+@@ -191,6 +195,8 @@
+         __threadfence_system();
+ #endif
+     } while (!value);
++    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1) :: "memory");
++    if(probe) *probe=t1-t0;
+ }
+
+ struct NativeMoeMemOps {
+@@ -368,6 +374,20 @@
+             // The full graph orders all routed reductions before the last one.
+             // One completion protects every CPU result and timing sample.
+             checkCudaErrors("Native full completion", cudaEventSynchronize(fullLast->completed));
++            int n=0,routes=0,hits=0,cpuUnique=0,stage=0;
++            double work=0,poll=0,wait=0;
++            for(auto &entry:fullLayers)if(entry->pending){
++                auto &x=*entry;
++                ++n; routes+=x.routes; hits+=x.hits; stage+=x.stagedRoutes;
++                wait+=x.host->gpuWaitNs*.001;work+=x.host->cpuWorkUs;poll+=x.host->cpuPollUs;
++                for(int i=0;i<x.routes;++i){
++                    if(x.host->resident[i]>=0)continue;
++                    bool seen=false;
++                    for(int j=0;j<i;++j)if(x.host->ids[i]==x.host->ids[j]){seen=true;break;}
++                    cpuUnique+=!seen;
++                }
++            }
++            std::fprintf(stderr,"[Box13] %d %d %d %d %d %d %.0f %.0f %.0f\n",n,fullLast->rows,routes,hits,cpuUnique,stage,work,poll,wait);
+             for (auto &entry : fullLayers) Observe(*entry, false);
+             fullLast = nullptr;
+         }
+@@ -443,14 +463,21 @@
+ #endif
+                 }
+                 if (canceled) continue;
++                const double published13=HybridNowUs();
++                box.cpuPollUs=published13-(deadline-30000000);
++                box.cpuWorkUs=0;
+                 if (!full) {
+                     if (previous) Observe(*previous);
+                     previous = &w;
+                 }
+                 const auto &layout = group.LayerLayout(w.table);
+                 if (w.rows > 1) {
+-                    RunBatch(w, r.phase, layout);
++                    const bool early13=full && (fastllm::v41Mode13.load() & 1) && layout.deepSeekV41 &&
++                        !w.standard && group.cpuDecodeReady && std::getenv("FT41_CPU_MISSES");
++                    RunBatch(w, r.phase, layout,early13);
++                    box.cpuWorkUs=HybridNowUs()-published13;
+                     __atomic_store_n(&box.computed, 1u, __ATOMIC_RELEASE);
++                    if(early13) cache.frequency->Observe(w.table * layout.experts, box.ids, w.routes);
+                     continue;
+                 }
+                 int hits = 0;
+@@ -533,7 +560,7 @@
+             __atomic_store_n(&box.computed, 1u, __ATOMIC_RELEASE);
+         }
+     }
+-    void RunBatch(Layer &w, FastllmMoeRoutePhase phase, const OffloadLayout &layout) {
++    void RunBatch(Layer &w, FastllmMoeRoutePhase phase, const OffloadLayout &layout, bool early13) {
+         auto &box = *w.host;
+         std::vector<int> missed, reuse;
+         w.hits = 0;
+@@ -543,13 +570,14 @@
+             box.staged[r] = -1;
+             box.gpu[r] = box.resident[r] >= 0 ? box.ids[r] : -1;
+             if (box.resident[r] >= 0) { ++w.hits; continue; }
++            if(early13)continue;
+             auto found = std::find(missed.begin(), missed.end(), box.ids[r]);
+             if (found == missed.end()) { missed.push_back(box.ids[r]); reuse.push_back(1); }
+             else ++reuse[found - missed.begin()];
+         }
+         for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
+             if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
+-        cache.frequency->Observe(w.table * layout.experts, box.ids, w.routes);
++        if(!early13)cache.frequency->Observe(w.table * layout.experts, box.ids, w.routes);
+         // Optional for bandwidth-limited V4.1 verification. Keep resident hits
+         // on CUDA and run cache misses on NUMA without per-step weight DMA.
+         static const bool cpuMisses = std::getenv("FT41_CPU_MISSES") != nullptr;
+@@ -886,7 +914,7 @@
+             if (cudaEventRecordWithFlags(w.done, cudaStreamPerThread, cudaEventRecordExternal) != cudaSuccess) return false;
+             if (FastllmCudaStreamUpdateCaptureDependencies(cudaStreamPerThread, residentTail.data(), residentTail.size(),
+                     cudaStreamAddCaptureDependencies) != cudaSuccess) return false;
+-            WaitNativeMoe<<<1, 1, 0, cudaStreamPerThread>>>(&w.mapped->computed);
++            WaitNativeMoe<<<1, 1, 0, cudaStreamPerThread>>>(&w.mapped->computed,&w.mapped->gpuWaitNs);
+             if (w.standard) ReduceStandardMailbox<<<dim3((w.hidden+255)/256, w.rows), 256, 0, cudaStreamPerThread>>>(
+                 w.mappedData + w.rows * w.hidden, w.compute->partial, w.compute->partial + w.routes * w.hidden,
+                 w.slots, w.slots + 2 * w.routes, static_cast<const float *>(score.cudaData),
